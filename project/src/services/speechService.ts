@@ -46,6 +46,18 @@ export class SpeechRecognitionService {
   private recognition: SpeechRecognition | null = null;
   private isSupported: boolean;
   private onTranscriptUpdate: ((transcript: string, isFinal: boolean) => void) | null = null;
+  private config = {
+    lang: 'en-IN',
+    maxAlternatives: 3,
+    continuous: true,
+    interimResults: true,
+  };
+  private ws: WebSocket | null = null;
+  private questionIndex: number = 0;
+  private onWSOpen: ((ev: Event) => void) | null = null;
+  private onWSMessage: ((msg: any) => void) | null = null;
+  private onWSClose: ((ev: CloseEvent) => void) | null = null;
+  private onWSError: ((ev: Event) => void) | null = null;
 
   constructor() {
     // Check for browser support
@@ -60,22 +72,94 @@ export class SpeechRecognitionService {
   private setupRecognition() {
     if (!this.recognition) return;
 
-    this.recognition.continuous = true;
-    this.recognition.interimResults = true;
-    this.recognition.lang = 'en-US';
-    this.recognition.maxAlternatives = 1;
+    this.recognition.continuous = this.config.continuous;
+    this.recognition.interimResults = this.config.interimResults;
+    // Use an accent-friendly default. Adjust if needed.
+    this.recognition.lang = this.config.lang;
+    // Consider multiple alternatives to better handle fast speech and accent variation
+    this.recognition.maxAlternatives = this.config.maxAlternatives;
   }
 
   private finalTranscript = '';
   private interimTranscript = '';
   private isCurrentlyRecording = false;
 
+  // Allow runtime configuration overrides for a session
+  configure(options: Partial<{ lang: string; maxAlternatives: number; continuous: boolean; interimResults: boolean }>) {
+    this.config = { ...this.config, ...options };
+    if (this.recognition) {
+      this.setupRecognition();
+    }
+  }
+
+  initWebSocket(url: string, handlers?: Partial<{ onopen: (ev: Event) => void; onmessage: (msg: any) => void; onclose: (ev: CloseEvent) => void; onerror: (ev: Event) => void }>) {
+    try {
+      this.ws = new WebSocket(url);
+    } catch (e) {
+      return;
+    }
+    this.onWSOpen = handlers?.onopen || null;
+    this.onWSMessage = handlers?.onmessage || null;
+    this.onWSClose = handlers?.onclose || null;
+    this.onWSError = handlers?.onerror || null;
+    this.ws.onopen = (ev) => {
+      this.onWSOpen?.(ev);
+    };
+    this.ws.onmessage = (ev) => {
+      let msg: any;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg && msg.type === 'question' && typeof msg.text === 'string') {
+        if (typeof msg.index === 'number') this.questionIndex = msg.index;
+        this.speak(String(msg.text));
+      } else if (msg && msg.type === 'complete' && typeof msg.text === 'string') {
+        this.speak(String(msg.text));
+      }
+      this.onWSMessage?.(msg);
+    };
+    this.ws.onclose = (ev) => {
+      this.onWSClose?.(ev);
+    };
+    this.ws.onerror = (ev) => {
+      this.onWSError?.(ev);
+    };
+  }
+
+  disconnectWebSocket() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.close(1000);
+    }
+    this.ws = null;
+  }
+
+  setQuestionIndex(i: number) {
+    this.questionIndex = i;
+  }
+
+  setServerMessageHandler(handler: (msg: any) => void) {
+    this.onWSMessage = handler;
+  }
+
+  speak(text: string) {
+    if (typeof window === 'undefined' || !(window as any).speechSynthesis) return;
+    const u = new (window as any).SpeechSynthesisUtterance(text);
+    u.rate = 1;
+    u.pitch = 1;
+    u.lang = this.config.lang || 'en-US';
+    (window as any).speechSynthesis.cancel();
+    (window as any).speechSynthesis.speak(u);
+  }
+
   // New method for live transcription with callback
-  startLiveRecording(onTranscriptUpdate: (transcript: string, isFinal: boolean) => void): Promise<void> {
+  startLiveRecording(onTranscriptUpdate: (transcript: string, isFinal: boolean) => void, options?: Partial<{ lang: string; maxAlternatives: number; continuous: boolean; interimResults: boolean }>): Promise<void> {
     return new Promise((resolve, reject) => {
       if (!this.recognition || !this.isSupported) {
         reject(new Error('Speech recognition not supported'));
         return;
+      }
+
+      // Apply per-session overrides if provided
+      if (options) {
+        this.configure(options);
       }
 
       this.finalTranscript = '';
@@ -86,13 +170,38 @@ export class SpeechRecognitionService {
       this.recognition.onresult = (event) => {
         let interimTranscript = '';
         let finalTranscript = this.finalTranscript;
+        let lastInterimChunk = '';
 
         for (let i = event.resultIndex; i < event.results.length; i++) {
-          const transcript = event.results[i][0].transcript;
-          if (event.results[i].isFinal) {
-            finalTranscript += transcript + ' ';
+          const res = event.results[i];
+          // Choose the alternative with the highest confidence
+          let bestAlt: SpeechRecognitionAlternative | null = null;
+          for (let j = 0; j < res.length; j++) {
+            const alt = res[j];
+            if (!bestAlt || (alt.confidence ?? 0) > (bestAlt.confidence ?? 0)) {
+              bestAlt = alt;
+            }
+          }
+          const bestTranscript = (bestAlt?.transcript || '').trim();
+
+          if (res.isFinal) {
+            if (bestTranscript) finalTranscript += bestTranscript + ' ';
+            if (this.ws && this.ws.readyState === WebSocket.OPEN && bestTranscript) {
+              try {
+                this.ws.send(JSON.stringify({ type: 'asr', mode: 'final', text: bestTranscript, questionIndex: this.questionIndex }));
+              } catch {}
+            }
           } else {
-            interimTranscript += transcript;
+            // Avoid repeating the same interim chunk to reduce jitter
+            if (bestTranscript && bestTranscript !== lastInterimChunk) {
+              interimTranscript = bestTranscript;
+              lastInterimChunk = bestTranscript;
+              if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                try {
+                  this.ws.send(JSON.stringify({ type: 'asr', mode: 'partial', text: bestTranscript, questionIndex: this.questionIndex }));
+                } catch {}
+              }
+            }
           }
         }
 

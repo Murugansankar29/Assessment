@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
-import { Clock, Play, CheckCircle, Code, Terminal, ArrowRight, AlertCircle } from 'lucide-react';
+import { Clock, Play, CheckCircle, Code, Terminal, ArrowRight, AlertCircle, ArrowLeft } from 'lucide-react';
 import { CodingQuestion } from '../types';
 import { ScoringService } from '../services/scoringService';
 import { geminiService } from '../services/geminiService';
 import { pistonService } from '../services/pistonService';
+import { MonacoEditor } from './MonacoEditor';
+import { generateTemplate } from '../utils/codeTemplates';
 
 interface CodingAssessmentProps {
   questions?: CodingQuestion[];
@@ -16,8 +18,8 @@ export const CodingAssessment: React.FC<CodingAssessmentProps> = ({ questions: p
   const [isLoadingQuestions, setIsLoadingQuestions] = useState(!propQuestions);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [code, setCode] = useState('');
-  const [selectedLanguage, setSelectedLanguage] = useState('python');
-  const [timeLeft, setTimeLeft] = useState(30 * 60); // 30 minutes per question
+  const [selectedLanguage, setSelectedLanguage] = useState('c');  // Default to C
+  const [timeLeft, setTimeLeft] = useState(30 * 60);
   const [testResults, setTestResults] = useState<any[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [allSolutions, setAllSolutions] = useState<any[]>([]);
@@ -51,6 +53,16 @@ export const CodingAssessment: React.FC<CodingAssessmentProps> = ({ questions: p
     }
   };
 
+  // Set timer based on current question
+  useEffect(() => {
+    if (questions.length === 0) return;
+    
+    // Set timer: 30 mins for first question, 45 mins for second
+    const questionTime = currentQuestionIndex === 0 ? 30 * 60 : 45 * 60;
+    setTimeLeft(questionTime);
+  }, [currentQuestionIndex, questions.length]);
+
+  // Timer countdown
   useEffect(() => {
     if (questions.length === 0) return;
     
@@ -58,7 +70,7 @@ export const CodingAssessment: React.FC<CodingAssessmentProps> = ({ questions: p
       setTimeLeft((prev) => {
         if (prev <= 1) {
           handleNext();
-          return 30 * 60; // Reset timer for next question
+          return 0;
         }
         return prev - 1;
       });
@@ -73,24 +85,13 @@ export const CodingAssessment: React.FC<CodingAssessmentProps> = ({ questions: p
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const getLanguageTemplate = (language: string) => {
-    switch (language) {
-      case 'python':
-        return '# Write your solution here\n\ndef solve():\n    # Your code here\n    pass\n\n# Main execution\nif __name__ == "__main__":\n    solve()';
-      case 'java':
-        return 'import java.util.*;\n\npublic class Solution {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        // Your code here\n    }\n}';
-      case 'cpp':
-        return '#include <iostream>\n#include <vector>\nusing namespace std;\n\nint main() {\n    // Your code here\n    return 0;\n}';
-      case 'c':
-        return '#include <stdio.h>\n#include <stdlib.h>\n\nint main() {\n    // Your code here\n    return 0;\n}';
-      default:
-        return '';
-    }
-  };
-
+  // Set initial code template when language or question changes
   useEffect(() => {
-    setCode(getLanguageTemplate(selectedLanguage));
-  }, [selectedLanguage]);
+    if (currentQuestion) {
+      const template = generateTemplate(selectedLanguage, currentQuestion);
+      setCode(template);
+    }
+  }, [selectedLanguage, currentQuestion]);
 
   const runCode = async () => {
     if (!currentQuestion) {
@@ -150,17 +151,57 @@ export const CodingAssessment: React.FC<CodingAssessmentProps> = ({ questions: p
       language: selectedLanguage
     };
 
-    const updatedSolutions = [...allSolutions, currentSolution];
+    const updatedSolutions = [...allSolutions];
+    updatedSolutions[currentQuestionIndex] = currentSolution;
     setAllSolutions(updatedSolutions);
 
     if (currentQuestionIndex < questions.length - 1) {
-      setCurrentQuestionIndex(prev => prev + 1);
-      setCode(getLanguageTemplate(selectedLanguage));
+      setCurrentQuestionIndex(prev => {
+        const next = prev + 1;
+        const nextQ = questions[next];
+        setCode(generateTemplate(selectedLanguage, nextQ));
+        return next;
+      });
       setTestResults([]);
-      setTimeLeft(30 * 60);
+      setError(null);
     } else {
       const scoredResults = ScoringService.scoreCoding(updatedSolutions);
       onComplete(scoredResults);
+    }
+  };
+
+  const handlePrevious = () => {
+    if (currentQuestionIndex > 0) {
+      // Save current solution before going back
+      const currentSolution = {
+        questionIndex: currentQuestionIndex,
+        code,
+        testResults,
+        language: selectedLanguage
+      };
+      
+      const updatedSolutions = [...allSolutions];
+      updatedSolutions[currentQuestionIndex] = currentSolution;
+      setAllSolutions(updatedSolutions);
+      
+      // Go to previous question
+      setCurrentQuestionIndex(prev => {
+        const prevIndex = prev - 1;
+        // Load previous solution if it exists
+        const previousSolution = updatedSolutions[prevIndex];
+        if (previousSolution) {
+          setCode(previousSolution.code);
+          setTestResults(previousSolution.testResults || []);
+          setSelectedLanguage(previousSolution.language);
+        } else {
+          const prevQ = questions[prevIndex];
+          setCode(generateTemplate(selectedLanguage, prevQ));
+          setTestResults([]);
+        }
+        return prevIndex;
+      });
+      
+      setError(null);
     }
   };
 
@@ -216,9 +257,26 @@ export const CodingAssessment: React.FC<CodingAssessmentProps> = ({ questions: p
           className="bg-gray-800/50 backdrop-blur-sm border border-yellow-500/30 rounded-2xl p-6 mb-6"
         >
           <div className="flex justify-between items-center">
-            <div>
-              <h1 className="text-2xl font-bold text-yellow-400">Coding Assessment</h1>
-              <p className="text-yellow-200">Problem {currentQuestionIndex + 1} of {questions.length}</p>
+            <div className="flex items-center gap-4">
+              {/* Back Button */}
+              <motion.button
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={handlePrevious}
+                disabled={currentQuestionIndex === 0}
+                className={`px-4 py-2 rounded-lg font-semibold flex items-center gap-2 transition-all duration-200 ${
+                  currentQuestionIndex > 0
+                    ? 'bg-gray-600 hover:bg-gray-500 text-white'
+                    : 'bg-gray-700 text-gray-500 cursor-not-allowed'
+                }`}
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back
+              </motion.button>
+              <div>
+                <h1 className="text-2xl font-bold text-yellow-400">Coding Assessment</h1>
+                <p className="text-yellow-200">Problem {currentQuestionIndex + 1} of {questions.length} • {currentQuestionIndex === 0 ? '30' : '45'} minutes</p>
+              </div>
             </div>
             <div className="flex items-center gap-6">
               <div className="flex items-center gap-2 text-yellow-300">
@@ -360,16 +418,10 @@ export const CodingAssessment: React.FC<CodingAssessmentProps> = ({ questions: p
                 </div>
               </div>
               
-              <textarea
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-                onPaste={(e) => e.preventDefault()}
-                onCopy={(e) => e.preventDefault()}
-                onCut={(e) => e.preventDefault()}
-                onDrop={(e) => e.preventDefault()}
-                onDragOver={(e) => e.preventDefault()}
-                className="w-full h-96 bg-gray-900 text-yellow-100 font-mono text-sm rounded-lg p-4 border border-yellow-500/30 focus:border-yellow-500 focus:outline-none resize-none"
-                placeholder="Write your solution here... (Copy/Paste disabled)"
+              <MonacoEditor
+                code={code}
+                language={selectedLanguage}
+                onChange={setCode}
               />
             </div>
 
@@ -476,7 +528,24 @@ export const CodingAssessment: React.FC<CodingAssessmentProps> = ({ questions: p
             )}
 
             {/* Navigation */}
-            <div className="flex justify-end">
+            <div className="flex justify-between">
+              {/* Previous Button (duplicate for consistency) */}
+              <motion.button
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={handlePrevious}
+                disabled={currentQuestionIndex === 0}
+                className={`px-6 py-3 rounded-xl font-semibold flex items-center gap-3 transition-all duration-200 ${
+                  currentQuestionIndex > 0
+                    ? 'bg-gray-600 hover:bg-gray-500 text-white'
+                    : 'bg-gray-700 text-gray-500 cursor-not-allowed'
+                }`}
+              >
+                <ArrowLeft className="w-5 h-5" />
+                Previous
+              </motion.button>
+              
+              {/* Next Button */}
               <motion.button
                 whileHover={{ scale: 1.05 }}
                 whileTap={{ scale: 0.95 }}
